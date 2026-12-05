@@ -248,18 +248,102 @@ typedef enum {
     VM_MODE_DONE
 } VMExecMode;
 
-/* Debugger: breakpoint, storia dei passi e output crescono su richiesta. La
+/* Debugger: breakpoint, storie dei thread e output crescono su richiesta. Una
  * storia tiene solo posizioni (riga, frame, testo dell'istruzione), nessun
  * dato: dice al passo indietro quale istruzione invertire. */
 #define DBG_BP_INIT_CAP       16
 #define DBG_HISTORY_INIT_CAP  1024
 #define DBG_OUT_INIT_CAP      4096
 
+/* ----------------------------------------------------------------------
+ *  Debugger per thread e undo causale (vm_dbgthr.h, vm_debug.h, Janus_dap.c)
+ *
+ *  Ogni thread del programma (il principale e ogni ramo di par) ha la sua
+ *  storia di azioni e il suo comando (passo, continua, undo fino a un indice).
+ *  Le dipendenze fra azioni sono l'ordine nel thread, i rendez-vous (una
+ *  coppia ssend/srecv lega i due thread: DbgSync) e fork/join dei par
+ *  (DbgParGroup). Nessun dato nella storia: solo posizioni.
+ * ---------------------------------------------------------------------- */
+
+#define DBG_REC_PLAIN 0
+#define DBG_REC_PAR   1   /* PAR_START: fork (e join, a par completato) */
+
+typedef struct DbgThr      DbgThr;
+typedef struct DbgParGroup DbgParGroup;
+
 typedef struct {
     int   line;
     char *frame;    /* heap */
     char *instr;    /* heap */
+    int   depth;    /* profondita' di chiamata del thread quando l'azione e' avvenuta */
+    int   kind;     /* DBG_REC_* */
+    DbgParGroup *par;   /* DBG_REC_PAR: i rami lanciati */
 } ExecRecord;
+
+typedef enum {
+    DBG_T_RUN,        /* esegue */
+    DBG_T_PAUSE,      /* fermo prima di un'istruzione */
+    DBG_T_WAITCOMM,   /* fermo prima di ssend/srecv, aspetta il partner */
+    DBG_T_BLOCKED,    /* dentro un'operazione su canale (inversione, uncall) */
+    DBG_T_JOIN,       /* aspetta i rami del suo par */
+    DBG_T_END,        /* ramo arrivato in fondo, aspetta i fratelli */
+    DBG_T_DONE        /* finito */
+} DbgThrState;
+
+typedef enum {
+    DBG_C_NONE,
+    DBG_C_STEP,       /* esegue l'istruzione corrente e si ferma alla successiva */
+    DBG_C_CONT,       /* esegue fino a un breakpoint */
+    DBG_C_PAUSE,      /* fermati alla prossima istruzione (all-stop) */
+    DBG_C_UNDO,       /* disfa all'indietro finche' hist_top >= undo_target */
+    DBG_C_ABORT       /* fork disfatto: il ramo esce senza eseguire */
+} DbgCmd;
+
+struct DbgParGroup {
+    DbgThr  *parent;
+    int      rec;          /* indice del record PAR nella storia del padre */
+    DbgThr **kids;
+    int      nkids;
+    int      start_line;   /* riga fisica di PAR_START */
+    int      joined;       /* tutti i rami in fondo: escono insieme */
+    int      cancel;       /* fork disfatto: i rami escono senza eseguire */
+    int      done;         /* tutti i rami usciti */
+};
+
+struct DbgThr {
+    int          id;           /* id del thread DAP: 1 = principale */
+    char        *name;         /* heap: "main", "main/1", "main/1/2" */
+    DbgThr      *parent;
+    DbgParGroup *group;        /* il par di cui e' un ramo (NULL: principale) */
+    DbgThrState  state;
+    DbgCmd       cmd;
+    int          go;           /* comando nuovo da eseguire */
+    int          undo_target;
+    int          line;         /* riga sorgente corrente */
+    int          phys;         /* riga fisica corrente */
+    char        *frame;        /* vm_name_set */
+    size_t       frame_cap;
+    int          depth;        /* profondita' di chiamata corrente */
+    int          opaque_pause; /* fermo dentro un'inversione (uncall in corso) */
+    int          undoing;      /* sta eseguendo un'inversa per il debugger */
+    int          exit_back;    /* uscito all'indietro da una call (vm_run_BT) */
+    int          branch_lo, branch_hi;  /* righe fisiche del ramo (0: principale) */
+    Channel     *comm_ch;      /* DBG_T_WAITCOMM: canale e direzione */
+    int          comm_send;
+    int          comm_go;
+    int          dead;         /* rami di un par disfatto: fuori dal registro */
+    ExecRecord  *hist;
+    int          hist_top, hist_cap;
+};
+
+/* Un rendez-vous avvenuto: chi ha spedito e chi ha ricevuto, e a quale azione
+ * della loro storia appartiene. live = 0 quando lo si disfa. */
+typedef struct {
+    DbgThr *s;  int si;
+    DbgThr *r;  int ri;
+    int     line_s, line_r;
+    int     live;
+} DbgSync;
 
 typedef struct {
     VMExecMode  mode;
@@ -269,9 +353,6 @@ typedef struct {
     int         current_line;
     char       *current_frame;      /* vm_name_set: puo' essere letto da un altro thread */
     size_t      current_frame_cap;
-    ExecRecord *history;
-    int         history_cap;
-    int         history_top;
     pthread_mutex_t pause_mtx;
     pthread_cond_t  pause_cond;
     void (*on_pause)(int line, const char *frame_name, void *userdata);
@@ -292,6 +373,14 @@ typedef struct {
     char       *last_error;         /* heap, NULL = nessun errore */
     int output_pipe_fd;   /* scrittura: la VM ci scrive sopra */
     int output_pipe_rd;   /* lettura:   Node.js legge da qui  */
+    /* Registro dei thread (protetto da pause_mtx; si sveglia su pause_cond). */
+    DbgThr    **thr;
+    int         nthr, thr_cap;
+    DbgSync    *sync;
+    int         nsync, sync_cap;
+    DbgThr     *focus;              /* thread mostrato dalle API senza id */
+    DbgThr     *stop_thr;           /* chi si e' fermato su un breakpoint */
+    char       *report;             /* heap: resoconto dell'ultimo comando */
 } VMDebugState;
 
 typedef struct {
@@ -316,6 +405,8 @@ struct ThreadArgs {
     ThreadArgs *sender_to_notify;
     char       *branch_path;        /* heap: indici dei rami dal par piu' esterno */
     int         inversion_depth;    /* quella del thread che lancia il par */
+    DbgThr     *dbg_thr;            /* il ramo nel registro del debugger (o NULL) */
+    DbgThr     *dbg_owner;          /* a chi si attribuiscono i suoi rendez-vous */
 };
 
 extern __thread ThreadArgs *current_thread_args;

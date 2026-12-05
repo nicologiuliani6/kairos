@@ -1,0 +1,28 @@
+// Fixture di tests/test-dap/test_dap_causal_undo.c: delega di un canale dentro
+// un par. Il ramo 1 passa c2 al ramo 2 su c1 (righe 11 e 14); il ramo 2 lo
+// usa per mandare x al ramo 3 (righe 15 e 18); il ramo 4 e' indipendente.
+procedure main()
+    local channel c1 = empty
+    local channel c2 = empty
+    local int x = 7
+    local int y = 0
+    local int w = 0
+    par
+        ssend(<c2>, c1)
+    and
+        local channel d = empty
+        srecv(<d>, c1)
+        ssend(<x>, d)
+        delocal channel d = empty
+    and
+        srecv(<y>, c2)
+    and
+        w += 1
+        w += 1
+    rap
+    show(y)
+    delocal int w = 2
+    delocal int y = 7
+    delocal int x = 0
+    delocal channel c2 = empty
+    delocal channel c1 = empty

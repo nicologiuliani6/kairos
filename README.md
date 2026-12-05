@@ -111,7 +111,7 @@ Or directly:
 | `make run FILE=f.kairos` | runs a program with `--dump-bytecode` |
 | `make test` | runs `tests/`, `examples/` and `lossless/` (5 s timeout each; `KAIROS_EXCLUDE` in the makefile excludes files) |
 | `make test-error` | every program in `test_error/` must stop with its tagged error (`*_ok.kairos` must run) |
-| `make test-dap` | debugger smoke test (step, step back, streamed output) |
+| `make test-dap` | debugger tests (step, step back, streamed output, causal undo across threads) |
 | `make release-app` | standalone app `build/dist/kairos` (PyInstaller) |
 | `make install-deps` / `make check-system` | venv and dependencies / system requirements check |
 | `make clean` | removes build artefacts |
@@ -136,7 +136,8 @@ src/
     vm_ops.h, ops_arith.h instructions and their inverses
     vm_par.h, vm_channel.h, vm_session.h, vm_ref_lock.h   par, channels, sessions, locks
     vm_frames.h           cloned frames (recursion, threads)
-    Janus_dap.c           debugger API (step, step back, breakpoints)
+    Janus_dap.c           debugger API (threads, step, step back, causal undo, breakpoints)
+    vm_debug.h, vm_dbgthr.h   debugger hook, thread registry, rendez-vous log
 examples/   examples (fib, producer/consumer, π-calculus, try, SAT, janus1982/ …)
 lossless/   reversible compression (BWT) and measurements
 tests/      programs that must run without errors
@@ -418,5 +419,9 @@ One line per instruction, `@SRC OPCODE arguments`, where `@SRC` is the source li
 
 ## Debugger and VS Code
 
-- **Debugger extension**: [kairos-vscode-debugger](https://github.com/nicologiuliani6/kairos-vscode-debugger), with forward and backward stepping (`Step Back`, `Reverse Continue`). A step back runs the inverse of the previous instruction inside the interpreter: a completed call or `par` is undone as a whole with its inverse, and a `show` is undone by printing again (it is its own inverse); the debugger keeps only the trace of positions, no data. Stepping back from the start of a procedure into its caller, inside the branches of a running `par`, or while stopped inside an `uncall` in progress, is not supported and is reported. With the package installed: `kairos.appPath = /usr/local/bin/kairos`, `kairos.libPath = /usr/local/lib/kairos/dap.so`. Install it (no sudo) with `curl -fsSL https://github.com/nicologiuliani6/kairos-vscode-debugger/releases/latest/download/install.sh | bash`.
+- **Debugger extension**: [kairos-vscode-debugger](https://github.com/nicologiuliani6/kairos-vscode-debugger), with forward and backward stepping (`Step Back`, `Reverse Continue`). A step back runs the inverse of the previous instruction inside the interpreter: a completed call or `par` is undone as a whole with its inverse, and a `show` is undone by printing again (it is its own inverse); the debugger keeps only the trace of positions, no data. Stepping back from the start of a procedure returns to the line of its call. Stepping back while stopped inside an `uncall` in progress is not supported and is reported. With the package installed: `kairos.appPath = /usr/local/bin/kairos`, `kairos.libPath = /usr/local/lib/kairos/dap.so`. Install it (no sudo) with `curl -fsSL https://github.com/nicologiuliani6/kairos-vscode-debugger/releases/latest/download/install.sh | bash`.
+- **Threads and causal undo**: every branch of a `par` is a debugger thread (`main/1`, `main/1/2`, ...), with its own position, history and step forward or back; a breakpoint stops all threads. A thread that reaches `ssend` or `srecv` waits there until its partner also arrives, so a rendez-vous is always one step of both. Undo follows the causal-consistent rule of the language: an action can be undone only after everything that depends on it (later actions of the same thread, the partner of each rendez-vous, the branches of a `par`) has been undone, and an action whose dependents are undone can always be undone.
+  - *Step back* in one thread undoes its last action. On a rendez-vous both halves are undone together (the sender gets its value back, the receiver's variable returns to 0); if the partner has already gone further, the step back is refused and the message names the lines to undo first in the partner.
+  - *Undo causally from this line* (editor context menu, or the custom DAP request `kairos.undoCausal` with `threadId` and `line`) computes the causal closure of that action, undoes it in a valid order and leaves every independent thread untouched; `kairos.previewCausal` returns the closure without running it. A completed `par` is undone as a whole by its parent; undoing the fork of a running `par` ends its branches. A delegated channel goes back to its previous holder.
+  - C API (`libvm_dap.so`): `vm_debug_step_thread`, `vm_debug_step_back_thread`, `vm_debug_undo_causal_line`, `vm_debug_causal_preview_json_ext`, `vm_debug_threads_json_ext`, `vm_debug_history_json_ext`, `vm_debug_vars_json_thread_ext`; test: `tests/test-dap/test_dap_causal_undo.c`.
 - **Standalone app**: `make release-app`.

@@ -7,15 +7,28 @@ LIBVM_1.0 {
     vm_debug_start;
     vm_debug_stop;
     vm_debug_step;
+    vm_debug_step_thread;
     vm_debug_step_back;
+    vm_debug_step_back_thread;
     vm_debug_continue;
     vm_debug_continue_inverse;
+    vm_debug_undo_causal;
+    vm_debug_undo_causal_line;
+    vm_debug_find_action;
+    vm_debug_find_action_thread;
+    vm_debug_causal_preview_json_ext;
     vm_debug_goto_line;
     vm_debug_set_breakpoint;
     vm_debug_clear_breakpoint;
     vm_debug_clear_all_breakpoints;
     vm_debug_dump_json_ext;
     vm_debug_vars_json_ext;
+    vm_debug_vars_json_thread_ext;
+    vm_debug_threads_json_ext;
+    vm_debug_history_json_ext;
+    vm_debug_focus_thread;
+    vm_debug_report_ext;
+    vm_debug_error_ext;
     vm_debug_output_ext;
   local:
     *;

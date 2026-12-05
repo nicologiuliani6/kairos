@@ -1,0 +1,29 @@
+// Fixture di tests/test-dap/test_dap_causal_undo.c: tre rami, i primi due
+// comunicano su c (rendez-vous alla riga 13 / 17), il terzo e' indipendente.
+procedure main()
+    local channel c = empty
+    local int a = 0
+    local int b = 0
+    local int x = 0
+    local int y = 0
+    local int z = 0
+    par
+        a += 1
+        x += 5
+        ssend(<x>, c)
+        a += 2
+    and
+        b += 1
+        srecv(<y>, c)
+        b += y
+    and
+        z += 7
+        z += 1
+    rap
+    show(a)
+    delocal int z = 8
+    delocal int y = 5
+    delocal int x = 0
+    delocal int b = 6
+    delocal int a = 3
+    delocal channel c = empty

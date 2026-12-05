@@ -607,6 +607,8 @@ static inline void op_srecv(VM *vm, const char *frame_name)
     }
     pthread_mutex_unlock(&chv->channel->mtx);
 
+    /* il debugger annota il rendez-vous prima che il mittente riparta */
+    dbg_sync_log(sender_to_wake, current_thread_args);
     notify_sender_turn_done(sender_to_wake);
     VM_TOKV_FREE(tokv);
 }

@@ -1,0 +1,35 @@
+// uncall di un par annidato con un rendez-vous fra il par interno e un ramo
+// del par esterno.
+procedure f(channel c, int p, int q, int r, int s)
+    par
+        p += 1
+        par
+            q += 2
+            ssend(<q>, c)
+        and
+            r += 3
+        rap
+        p += 10
+    and
+        srecv(<s>, c)
+        s += 1
+    rap
+
+procedure main()
+    local channel c = empty
+    local int p = 0
+    local int q = 0
+    local int r = 0
+    local int s = 0
+    call f(c, p, q, r, s)
+    show(s)
+    uncall f(c, p, q, r, s)
+    show(p)
+    show(q)
+    show(r)
+    show(s)
+    delocal int s = 0
+    delocal int r = 0
+    delocal int q = 0
+    delocal int p = 0
+    delocal channel c = empty

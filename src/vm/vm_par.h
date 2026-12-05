@@ -36,6 +36,8 @@ static void vm_invert_free_cache(void);   /* vm_invert.h: cache __thread dell'in
 void vm_run_BT(VM *vm, char *buffer, char *frame_name_init);
 void invert_op_to_line(VM *vm, const char *frame_name, char *buffer,
                        uint start, uint stop, int honor_if_line_skip);
+static int  dbg_undo_unit(VM *vm, char *buf, const char *fname, char *cur_ptr, char **newptr);
+static void dbg_pop_last_action(VMDebugState *d, DbgThr *t);   /* vm_invert.h */
 
 /* ======================================================================
  *  PAR — struttura di un blocco parallelo
@@ -89,8 +91,62 @@ static inline ParBlock scan_par_block(char *par_ptr)
     return pb;
 }
 
-static inline void exec_par_threads(VM *vm, char *buffer, const char *frame_name,
-                                    ParBlock *pb, int is_inverse)
+/* Riga fisica dell'ultima riga del ramo t (quella prima di THREAD_ o PAR_END). */
+static inline int par_branch_last_line(ParBlock *pb, int t)
+{
+    if (t + 1 < pb->count) return atoi(pb->starts[t + 1]) - 2;
+    /* l'ultimo ramo finisce prima di PAR_END, la riga che precede after_end */
+    if (!pb->after_end) return atoi(pb->starts[t]);
+    const char *e = pb->after_end - 1;            /* '\n' di PAR_END */
+    const char *b = e;
+    while (b > pb->starts[t] && b[-1] != '\n') b--;
+    return atoi(b) - 1;
+}
+
+/* Registra i rami nel debugger: un DbgThr per ramo, figli del thread corrente
+ * e legati al record PAR che il gancio ha appena messo nella sua storia. Un
+ * ramo parte col comando del padre: CONT se il padre continuava, altrimenti
+ * si ferma alla sua prima istruzione. Dentro un'inversione i rami non sono nel
+ * registro: i loro rendez-vous vanno a chi li ha lanciati. */
+static inline DbgParGroup *par_dbg_register(VM *vm, ParBlock *pb, ThreadArgs **args)
+{
+    DbgThr *me = dbg_me();
+    VMDebugState *d = vm->dbg;
+    if (!me || !d || !d->initialized || pb->count == 0) {
+        for (int t = 0; t < pb->count; t++) { args[t]->dbg_thr = NULL; args[t]->dbg_owner = tl_dbg_owner; }
+        return NULL;
+    }
+    pthread_mutex_lock(&d->pause_mtx);
+    DbgParGroup *g = (DbgParGroup *)calloc(1, sizeof(DbgParGroup));
+    g->kids = (DbgThr **)calloc((size_t)pb->count, sizeof(DbgThr *));
+    g->parent = me;
+    g->rec = me->hist_top;
+    g->start_line = me->phys;
+    g->nkids = pb->count;
+    if (g->rec >= 0 && me->hist[g->rec].kind == DBG_REC_PAR) me->hist[g->rec].par = g;
+    for (int t = 0; t < pb->count; t++) {
+        size_t nl = strlen(me->name) + 16;
+        char nm[nl];
+        snprintf(nm, nl, "%s/%d", me->name, t + 1);
+        DbgThr *k = dbg_thr_new(d, me, nm);
+        if (!k) { pthread_mutex_unlock(&d->pause_mtx); vm_debug_panic("[DAP] out of memory\n"); }
+        k->group = g;
+        k->cmd = (me->cmd == DBG_C_CONT) ? DBG_C_CONT : DBG_C_STEP;
+        k->branch_lo = atoi(pb->starts[t]);
+        k->branch_hi = par_branch_last_line(pb, t);
+        k->line = me->line;
+        g->kids[t] = k;
+        args[t]->dbg_thr = k;
+        args[t]->dbg_owner = k;
+    }
+    pthread_mutex_unlock(&d->pause_mtx);
+    return g;
+}
+
+/* Ritorna 1 se il debugger ha disfatto il fork (i rami sono usciti senza
+ * eseguire nulla): il chiamante resta sulla riga di PAR_START. */
+static inline int exec_par_threads(VM *vm, char *buffer, const char *frame_name,
+                                   ParBlock *pb, int is_inverse)
 {
     pthread_mutex_t done_mtx  = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t  done_cond = PTHREAD_COND_INITIALIZER;
@@ -114,6 +170,8 @@ static inline void exec_par_threads(VM *vm, char *buffer, const char *frame_name
         args[t]->inversion_depth = g_inversion_depth;
     }
 
+    DbgParGroup *grp = par_dbg_register(vm, pb, args);
+
     /* Tutti i thread partono insieme; canali e lock sui parametri serializzano
        gli accessi condivisi dove serve. */
     /* i rami partono eseguibili; chi li lancia smette di esserlo finche' aspetta */
@@ -123,6 +181,14 @@ static inline void exec_par_threads(VM *vm, char *buffer, const char *frame_name
         if (pthread_create(&args[t]->tid, NULL, thread_entry, args[t]) != 0)
             vm_debug_panic("[VM] PAR: cannot create the thread of branch %d of %d "
                            "(system out of memory)\n", t, pb->count);
+
+    if (grp) {
+        /* il padre aspetta i rami; lo rimette in esecuzione l'ultimo che esce */
+        pthread_mutex_lock(&vm->dbg->pause_mtx);
+        if (!grp->done) grp->parent->state = DBG_T_JOIN;
+        pthread_cond_broadcast(&vm->dbg->pause_cond);
+        pthread_mutex_unlock(&vm->dbg->pause_mtx);
+    }
 
     pthread_mutex_lock(&done_mtx);
     for (;;) {
@@ -176,6 +242,7 @@ static inline void exec_par_threads(VM *vm, char *buffer, const char *frame_name
         free(args[t]);
     }
     free(args);
+    return grp ? grp->cancel : 0;
 }
 
 /* ======================================================================
@@ -190,6 +257,9 @@ static void *thread_entry(void *arg)
     const char *fname = args->frame_name;   /* vive quanto il thread */
     __atomic_add_fetch(&g_par_attivi, 1, __ATOMIC_SEQ_CST);   /* prima di current_thread_args */
     current_thread_args = args;
+    tl_dbg_thr    = args->dbg_thr;     /* debugger: il ramo nel registro, o NULL */
+    tl_dbg_owner  = args->dbg_owner;
+    tl_dbg_opaque = 0;
     g_branch_path = args->branch_path;
     g_inversion_depth = args->inversion_depth;
     session_thread_begin();   /* vm_session.h */
@@ -207,12 +277,16 @@ static void *thread_entry(void *arg)
         int nlines = 0;
         int has_complex = 0;
         char *scan = args->start_ptr;
+        int pdepth = 0;   /* par annidati nel ramo: i loro THREAD_ e PAR_END non lo chiudono */
         while (scan && *scan) {
             char *nl = strchr(scan, '\n');
             if (!nl) break;
             VM_LINE_DUP(lb, scan, nl);
             char *fw = strtok(skip_lineno(lb), " \t");
-            if (!fw || strncmp(fw, "THREAD_", 7) == 0 || !strcmp(fw, "PAR_END")) break;
+            if (!fw) break;
+            if (pdepth == 0 && (strncmp(fw, "THREAD_", 7) == 0 || !strcmp(fw, "PAR_END"))) break;
+            if (!strcmp(fw, "PAR_START")) pdepth++;
+            else if (!strcmp(fw, "PAR_END")) pdepth--;
             if (!strcmp(fw, "CALL") || !strcmp(fw, "UNCALL") ||
                 !strcmp(fw, "JMP") || !strcmp(fw, "JMPF") ||
                 !strcmp(fw, "EVAL") || !strcmp(fw, "ASSERT") ||
@@ -270,27 +344,38 @@ static void *thread_entry(void *arg)
     }
 
     char *ptr = args->start_ptr;
+    /* debugger: il ramo e' nel registro (vm_dbgthr.h) */
+    DbgThr *dt = (vm->dbg && vm->dbg->initialized && !args->is_inverse) ? args->dbg_thr : NULL;
 
     while (ptr && *ptr) {
         char *nl = strchr(ptr, '\n'); if (!nl) break;
         VM_LINE_DUP(lb, ptr, nl);
         char *fw = strtok(skip_lineno(lb), " \t");
+        int at_end = (!fw || strncmp(fw, "THREAD_", 7) == 0 || !strcmp(fw, "PAR_END"));
 
-        if (!fw || strncmp(fw, "THREAD_", 7) == 0 || !strcmp(fw, "PAR_END"))
-            break;
-
-        if (vm->dbg && vm->dbg->initialized) {
-            if (!strcmp(fw, "DECL") || !strcmp(fw, "LABEL")) {
-                vm->dbg->current_line = par_extract_srcline(ptr);
-            } else if (strcmp(fw, "PARAM") != 0) {
-                dbg_hook(vm->dbg, par_extract_srcline(ptr), fname, lb, 0);
+        if (dt && (at_end || (strcmp(fw, "DECL") && strcmp(fw, "LABEL") && strcmp(fw, "PARAM")))) {
+            /* In fondo al ramo il gancio aspetta i fratelli (join); da li' il
+             * ramo si puo' ancora disfare all'indietro. */
+            VM_LINE_DUP(raw, ptr, nl);
+            int h = dbg_hook(vm, par_extract_srcline(ptr), fname, raw, at_end ? DBG_AT_END : 0);
+            if (h == DBG_LEAVE) goto thread_exit;
+            if (h == DBG_BACK) {
+                char *np = ptr;
+                if (dbg_undo_unit(vm, args->buffer, fname, ptr, &np) == DBG_U_OK) ptr = np;
+                continue;
             }
         }
+        if (at_end) break;
+
         if (!strcmp(fw, "PAR_START")) {
             ParBlock pb = scan_par_block(nl + 1);
-            exec_par_threads(vm, args->buffer, fname, &pb, args->is_inverse);
-            ptr = pb.after_end ? pb.after_end : nl + 1;
+            int annullato = exec_par_threads(vm, args->buffer, fname, &pb, args->is_inverse);
             par_block_free(&pb);
+            if (annullato) {        /* debugger: fork disfatto, si resta su PAR_START */
+                dbg_pop_last_action(vm->dbg, dt);
+                continue;
+            }
+            ptr = pb.after_end ? pb.after_end : nl + 1;
             continue;
         }
         else if (!strcmp(fw, "SHOW"))   op_show(vm, fname);
@@ -343,16 +428,31 @@ static void *thread_entry(void *arg)
             /* Restore '\n' before any recursive scan on args->buffer (collect_ifs /
                vm_run_BT scan it line-by-line; an active '\0' would short-circuit strchr). */
             vm->frames[cfi]->active++;   /* per la rientranza mutua (Janus.c CALL) */
-            if (do_invert)
+            DbgThr *me = dbg_me();
+            if (do_invert) {
+                tl_dbg_opaque++;    /* la uncall e' un'azione sola per il debugger */
                 invert_op_to_line(vm, thread_key, args->buffer,
                                   vm->frames[cfi]->end_addr - 1, vm->frames[cfi]->addr + 1, 1);
-            else {
+                tl_dbg_opaque--;
+            } else {
+                if (me) me->depth++;
                 vm_run_BT(vm, args->buffer, thread_key);
+                if (me) me->depth--;
             }
             vm->frames[cfi]->active--;
             for (int k = 0; k < pc; k++) vm->frames[cfi]->vars[pi[k]] = sv[k];
             stack_restore(&vm->frames[cfi]->LocalVariables, slv);
             VM_PARAM_SAVE_FREE(sv);
+            if (me && me->exit_back) {
+                /* debugger: uscito all'indietro dalla procedura, si torna sulla
+                 * riga della call */
+                me->exit_back = 0;
+                dbg_pop_last_action(vm->dbg, me);
+                continue;
+            }
+            if (vm->dbg && vm->dbg->initialized && dt &&
+                (vm->dbg->shutting_down || vm->dbg->mode == VM_MODE_DONE))
+                goto thread_exit;
         }
         else if (!strcmp(fw, "LABEL"))  op_label(vm, fname, args->buffer);
         else if (!strcmp(fw, "START") ||
@@ -362,6 +462,28 @@ static void *thread_entry(void *arg)
         ptr = nl + 1;
     }
 thread_exit:
+    if (args->dbg_thr && vm->dbg) {
+        /* debugger: il ramo e' finito; l'ultimo dei fratelli rimette in
+         * esecuzione il padre, prima che questo si svegli dal join */
+        VMDebugState *d = vm->dbg;
+        pthread_mutex_lock(&d->pause_mtx);
+        DbgThr *me = args->dbg_thr;
+        me->state = DBG_T_DONE;
+        DbgParGroup *g = me->group;
+        if (g) {
+            int all = 1;
+            for (int k = 0; k < g->nkids; k++)
+                if (g->kids[k]->state != DBG_T_DONE) { all = 0; break; }
+            if (all) {
+                g->done = 1;
+                if (g->parent && g->parent->state == DBG_T_JOIN) g->parent->state = DBG_T_RUN;
+            }
+        }
+        pthread_cond_broadcast(&d->pause_cond);
+        pthread_mutex_unlock(&d->pause_mtx);
+    }
+    tl_dbg_thr = NULL;
+    tl_dbg_owner = NULL;
     session_thread_end();
     g_branch_locals = NULL;
     stack_release(&branch_locals);

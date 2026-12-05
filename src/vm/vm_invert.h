@@ -828,7 +828,8 @@ typedef struct { uint start_line, end_line; } ParRange;
 
 /* Vettore che cresce: nessun numero massimo di par per procedura (prima 32,
  * oltre i quali le istruzioni dei par in più venivano eseguite due volte
- * all'indietro). *outp va liberato con free. */
+ * all'indietro). Ci sono anche i par annidati, in ordine di PAR_START.
+ * *outp va liberato con free. */
 static inline int collect_par_ranges(char *buf, uint proc_start, uint proc_end,
                                      ParRange **outp)
 {
@@ -864,7 +865,11 @@ static inline int collect_par_ranges(char *buf, uint proc_start, uint proc_end,
                         if (depth == 0) {
                             out[n].end_line = max_inner;
                             n++;
-                            ptr = nl2 + 1;
+                            /* si riparte dalla riga dopo PAR_START: si
+                             * raccolgono anche i par annidati, perche' un
+                             * ramo che si inverte da solo (g_inv_branch_*)
+                             * salta il proprio par ma non quelli che contiene */
+                            ptr = nl + 1;
                             goto next;
                         }
                     }
@@ -904,9 +909,19 @@ static int invert_call_via_compiled_inverse(VM *vm, char *buf, uint caller_fi, c
 {
     if (!pn) return 0;
     size_t pl = strlen(pn);
+    const size_t sl = sizeof("__inv") - 1;
     char invn[pl + sizeof("__inv")];
-    memcpy(invn, pn, pl);
-    memcpy(invn + pl, "__inv", sizeof("__inv"));
+    if (pl > sl && !strcmp(pn + pl - sl, "__inv")) {
+        /* `CALL f__inv` e' una `uncall f` compilata: il suo inverso e' `call f`,
+         * cioe' il corpo di f in avanti. Invertire a tempo di esecuzione il
+         * corpo di f__inv (con i par e i frame clonati dei rami) non serve e
+         * sbaglia quando f__inv contiene un par. */
+        memcpy(invn, pn, pl - sl);
+        invn[pl - sl] = '\0';
+    } else {
+        memcpy(invn, pn, pl);
+        memcpy(invn + pl, "__inv", sizeof("__inv"));
+    }
     if (char_id_map_lookup(&FrameIndexer, invn) < 0) return 0;
     uint cfi = current_thread_args ? clone_frame_for_thread(vm, invn)
                                    : char_id_map_get(&FrameIndexer, invn);
@@ -1333,7 +1348,7 @@ void invert_op_to_line(VM *vm, const char *frame_name, char *buffer,
             VmDec *dv = cur >= 1 ? vm_dec_riga(cur - 1) : NULL;
             if (dv && dv->opc == opc_s) {
                 if (vm->dbg && vm->dbg->initialized)
-                    dbg_hook(vm->dbg, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
+                    dbg_hook(vm, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
                 inv_esegui_semplice(vm, cur_frame, fi, lp_op[i], dv);
                 i--;
                 continue;
@@ -1484,7 +1499,7 @@ void invert_op_to_line(VM *vm, const char *frame_name, char *buffer,
 
         if (op_tag == INVOP_CALL) {
             if (vm->dbg && vm->dbg->initialized)
-                dbg_hook(vm->dbg, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
+                dbg_hook(vm, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
             char *pn = strtok(NULL, " \t");
             if (invert_call_via_compiled_inverse(vm, orig, get_findex(frame_name), pn)) {
                 i--; continue;
@@ -1531,7 +1546,7 @@ void invert_op_to_line(VM *vm, const char *frame_name, char *buffer,
         }
         if (op_tag == INVOP_UNCALL) {
             if (vm->dbg && vm->dbg->initialized)
-                dbg_hook(vm->dbg, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
+                dbg_hook(vm, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
             char *pn = strtok(NULL, " \t");
             /* Ricorsiva se pn è il nome base del frame corrente. */
             int is_rec = vm_base_eq(frame_name, pn);
@@ -1581,7 +1596,7 @@ void invert_op_to_line(VM *vm, const char *frame_name, char *buffer,
            Le istruzioni interne sono già skippate da line_is_inside_par. */
         if (op_tag == INVOP_PAR_START) {
             if (vm->dbg && vm->dbg->initialized)
-                dbg_hook(vm->dbg, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
+                dbg_hook(vm, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
             /* cur è il numero-riga stampato nel bytecode (es. 52 per "0052 PAR_START").
                Il blocco PAR da scansionare inizia dalla riga successiva
                (THREAD_0), quindi fisicamente cur+1. */
@@ -1598,7 +1613,7 @@ void invert_op_to_line(VM *vm, const char *frame_name, char *buffer,
             if (op_tag == INVOP_DECL || op_tag == INVOP_LABEL) {
                 vm->dbg->current_line = invert_extract_srcline(lp[i]);
             } else if (op_tag != INVOP_PARAM) {
-                dbg_hook(vm->dbg, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
+                dbg_hook(vm, invert_extract_srcline(lp[i]), cur_frame, lp[i], 0);
             }
         }
 
@@ -2112,111 +2127,114 @@ static void exec_branch_inverse(VM *vm, char *original_buffer,
 
 
 /* ======================================================================
- *  Passo indietro del debugger, dentro il ciclo dell'interprete
+ *  Undo di un'azione del thread, dentro il ciclo dell'interprete
  *
- *  La VM e' ferma prima dell'istruzione `cur` (riga fisica). L'istruzione da
- *  disfare e' l'ultima eseguita nello stesso frame: se in mezzo ci sono righe
- *  di frame chiamati, era una call (o uncall) e la si disfa intera. Se ne
- *  esegue l'inversa sullo store corrente, si riallinea lo stack dei rami degli
- *  if aperti alla nuova posizione e si ritorna il puntatore alla sua riga: il
- *  ciclo riparte da li' e il debugger vi si ferma. La storia del debugger tiene
- *  solo posizioni, nessun dato. Un show si disfa ristampando (Inv(show) =
- *  show); un par completato si disfa per intero, come una call.
+ *  Il thread e' fermo prima dell'istruzione `cur` e il gancio (dbg_hook) gli
+ *  ha chiesto di disfare l'ultima azione della sua storia. L'unita' da
+ *  disfare dipende dalla profondita' di chiamata corrente del thread:
+ *    - l'ultima azione e' nel frame corrente: la si inverte;
+ *    - e' piu' in profondita': era dentro una call (o un par) completata, e si
+ *      disfa la call intera, con l'inversa del corpo;
+ *    - e' meno in profondita': il thread e' all'inizio della procedura
+ *      chiamata e nulla e' stato fatto dentro; si torna sulla riga della call
+ *      (DBG_U_EXIT: lo fa il chiamante, che ha il record di attivazione).
+ *  Un par completato si disfa per intero (l'inversa di par c1 and c2 rap e'
+ *  par I(c1) and I(c2) rap). Un ssend si disfa con srecv e viceversa: il
+ *  partner, che il debugger fa disfare nello stesso momento la sua meta' del
+ *  rendez-vous, rimanda indietro il valore. Un show si disfa ristampando.
+ *  Le inverse girano come dentro un'inversione (g_inversion_depth > 0): un
+ *  local di un canale ritrova il canale che il suo delocal aveva conservato,
+ *  quindi un canale delegato torna al suo titolare di prima.
  *
- *  Resta fuori, con un messaggio in last_error, risalire oltre l'inizio
- *  della procedura: richiede il record di attivazione del chiamante, che non
- *  e' parte dello store.
+ *  Poi si tolgono dalla storia le azioni disfatte (e i loro rendez-vous), si
+ *  riallinea lo stack dei rami degli if aperti alla nuova posizione e si
+ *  ritorna il puntatore alla riga dell'azione disfatta: il ciclo riparte da
+ *  li' e il gancio vi si ferma (o continua a disfare).
  * ====================================================================== */
-static char *dbg_step_back_here(VM *vm, char *buf, const char *fname, char *cur_ptr,
-                                int floor)
+static int dbg_undo_unit(VM *vm, char *buf, const char *fname, char *cur_ptr, char **newptr)
 {
     VMDebugState *d = vm->dbg;
-    uint cur_phys = (uint)atoi(cur_ptr);
-    int top = d->history_top;
-    int cur_rec = (top >= 0 && (uint)atoi(d->history[top].instr) == cur_phys &&
-                   !strcmp(d->history[top].frame, fname)) ? top : top + 1;
-    const char *why = NULL;
-    int k = cur_rec - 1;
-    while (k > floor && strcmp(d->history[k].frame, fname) != 0) k--;
-    if (k < 0)
-        why = "step back: no previous instruction to undo";
-    else if (k <= floor)
-        why = "step back past the start of the procedure: the caller's activation record "
-              "is not part of the store";
-    uint phys = 0;
-    ParRange par = { 0, 0 };   /* par completato da disfare per intero */
-    if (!why) {
-        phys = (uint)atoi(d->history[k].instr);
-        uint fi0 = get_findex(fname);
-        ParRange *pars = NULL;
-        int npars = collect_par_ranges(buf, vm->frames[fi0]->addr + 1,
-                                       vm->frames[fi0]->end_addr, &pars);
-        /* il par piu' esterno che contiene la riga */
-        for (int i = 0; i < npars; i++)
-            if (phys > pars[i].start_line && phys <= pars[i].end_line &&
-                (!par.start_line || pars[i].start_line < par.start_line))
-                par = pars[i];
-        free(pars);
-    }
-    if (par.start_line) {
-        /* Come una call completata, un par completato si disfa per intero:
-         * l'inversa di par c1 and c2 rap e' par I(c1) and I(c2) rap. Si
-         * scartano i record dei rami e ci si ferma sulla riga del par. */
-        pthread_mutex_lock(&d->pause_mtx);
-        d->mode = VM_MODE_CONTINUE_INV;
-        pthread_mutex_unlock(&d->pause_mtx);
-        dbg_set_error(d, NULL);
-        /* l'inverter svuota la pila dei local del frame: quella dei local
-         * aperti fuori dal par va conservata */
-        uint pfi = get_findex(fname);
-        Stack slv = vm->frames[pfi]->LocalVariables;
-        stack_init(&vm->frames[pfi]->LocalVariables);
-        invert_op_to_line(vm, fname, buf, par.end_line, par.start_line - 1, 1);
-        stack_restore(&vm->frames[pfi]->LocalVariables, slv);
-        while (k > floor) {
-            uint lk = (uint)atoi(d->history[k].instr);
-            if (!strcmp(d->history[k].frame, fname) &&
-                !(lk > par.start_line && lk <= par.end_line))
-                break;
-            k--;
-        }
-        phys = par.start_line;
-    }
-    char *fw = NULL;
-    VM_LINE_COPY(ins, (why || par.start_line) ? "" : d->history[k].instr);
-    if (!why && !par.start_line) {
-        fw = strtok(skip_lineno(ins), " \t");
-        if (fw && *fw == '@') fw = strtok(NULL, " \t");
-        if (!fw)
-            why = "step back: unreadable instruction";
-        else if (!strcmp(fw, "SSEND") || !strcmp(fw, "SRECV"))
-            why = "step back over ssend/srecv: the inverse needs the partner";
-    }
-    if (why) {
-        dbg_set_error(d, why);
-        d->history_top = cur_rec - 1;   /* la riga corrente si registra di nuovo */
-        return cur_ptr;
-    }
-    dbg_set_error(d, NULL);
+    DbgThr *t = tl_dbg_thr;
+    *newptr = cur_ptr;
+    if (!d || !t) return DBG_U_FAIL;
 
-    uint cfi = get_findex(fname);
-    if (par.start_line) fw = "";   /* gia' disfatto sopra */
-    /* Mentre si esegue l'inversa (che per una call attraversa tutto il corpo)
-     * il debugger non si ferma; si ferma dopo, sulla riga disfatta. */
     pthread_mutex_lock(&d->pause_mtx);
-    d->mode = VM_MODE_CONTINUE_INV;
+    int top = t->hist_top;
+    if (top < 0) {
+        dbg_set_error(d, "step back: no previous instruction to undo");
+        pthread_mutex_unlock(&d->pause_mtx);
+        return DBG_U_FAIL;
+    }
+    if (t->hist[top].depth < t->depth) {
+        pthread_mutex_unlock(&d->pause_mtx);
+        return DBG_U_EXIT;
+    }
+    int s = top;
+    while (s > 0 && t->hist[s].depth != t->depth) s--;   /* la call completata */
+    int kind = t->hist[s].kind;
+    VM_LINE_COPY(ins, t->hist[s].instr);
+    t->undoing = 1;
     pthread_mutex_unlock(&d->pause_mtx);
-    if      (!strcmp(fw, "CALL"))    branch_inverse_call  (vm, buf, fname, cfi);
-    else if (!strcmp(fw, "UNCALL"))  branch_inverse_uncall(vm, buf, fname, cfi);
-    else if (!strcmp(fw, "PUSHEQ"))  op_pusheq_inv(vm, fname);
-    else if (!strcmp(fw, "MINEQ"))   op_mineq_inv (vm, fname);
-    else if (!strcmp(fw, "XOREQ"))   op_xoreq_inv (vm, fname);
-    else if (!strcmp(fw, "SWAP"))    op_swap_inv  (vm, fname);
-    else if (!strcmp(fw, "PUSH"))    op_pop       (vm, fname);
-    else if (!strcmp(fw, "POP"))     op_push      (vm, fname);
-    else if (!strcmp(fw, "LOCAL"))   op_delocal   (vm, fname);
-    else if (!strcmp(fw, "DELOCAL")) op_local     (vm, fname);
-    else if (!strcmp(fw, "SHOW"))    op_show      (vm, fname);   /* Inv(show) = show */
+
+    uint cur_phys = (uint)atoi(cur_ptr);
+    uint phys = (uint)atoi(ins);
+    uint cfi = get_findex(fname);
+    /* in un ramo, alla sua profondita' 0, il frame e' quello del padre: gli if
+     * e i par fuori dal ramo non sono suoi */
+    int in_branch = t->branch_lo > 0 && t->depth == 0;
+    uint blo = in_branch ? (uint)t->branch_lo : 0;
+    uint bhi = in_branch ? (uint)t->branch_hi : UINT_MAX;
+
+    tl_dbg_opaque++;
+    if (kind == DBG_REC_PAR) {
+        /* la raccolta parte dal PAR_START del record: cosi' si trova anche un
+         * par annidato, che dall'inizio del frame sarebbe coperto da quello
+         * esterno */
+        ParRange *pars = NULL, par = { 0, 0 };
+        int npars = collect_par_ranges(buf, phys, vm->frames[cfi]->end_addr, &pars);
+        if (npars > 0 && pars[0].start_line == phys) par = pars[0];
+        free(pars);
+        if (par.start_line) {
+            /* l'inverter svuota la pila dei local del frame: quella dei local
+             * aperti fuori dal par va conservata */
+            Stack slv = vm->frames[cfi]->LocalVariables;
+            stack_init(&vm->frames[cfi]->LocalVariables);
+            uint olo = g_inv_branch_lo, ohi = g_inv_branch_hi, ofr = g_inv_branch_frame;
+            if (in_branch) {
+                VM_FRAME_BASE(bbase, fname);
+                g_inv_branch_frame = char_id_map_get(&FrameIndexer, bbase);
+                g_inv_branch_lo = blo;
+                g_inv_branch_hi = bhi;
+            }
+            invert_op_to_line(vm, fname, buf, par.end_line, par.start_line - 1, 1);
+            g_inv_branch_lo = olo; g_inv_branch_hi = ohi; g_inv_branch_frame = ofr;
+            stack_restore(&vm->frames[cfi]->LocalVariables, slv);
+        }
+    } else {
+        char *fw = strtok(skip_lineno(ins), " \t");
+        g_inversion_depth++;
+        if (!fw) { }
+        else if (!strcmp(fw, "CALL"))    branch_inverse_call  (vm, buf, fname, cfi);
+        else if (!strcmp(fw, "UNCALL"))  branch_inverse_uncall(vm, buf, fname, cfi);
+        else if (!strcmp(fw, "PUSHEQ"))  op_pusheq_inv(vm, fname);
+        else if (!strcmp(fw, "MINEQ"))   op_mineq_inv (vm, fname);
+        else if (!strcmp(fw, "XOREQ"))   op_xoreq_inv (vm, fname);
+        else if (!strcmp(fw, "SWAP"))    op_swap_inv  (vm, fname);
+        else if (!strcmp(fw, "PUSH"))    op_pop       (vm, fname);
+        else if (!strcmp(fw, "POP"))     op_push      (vm, fname);
+        else if (!strcmp(fw, "SSEND"))   op_srecv     (vm, fname);
+        else if (!strcmp(fw, "SRECV"))   op_ssend     (vm, fname);
+        else if (!strcmp(fw, "LOCAL"))   op_delocal   (vm, fname);
+        else if (!strcmp(fw, "DELOCAL")) op_local     (vm, fname);
+        else if (!strcmp(fw, "SHOW"))    op_show      (vm, fname);   /* Inv(show) = show */
+        g_inversion_depth--;
+    }
+    tl_dbg_opaque--;
+
+    pthread_mutex_lock(&d->pause_mtx);
+    t->undoing = 0;
+    dbg_thr_truncate(d, t, s - 1);
+    pthread_mutex_unlock(&d->pause_mtx);
 
     /* Rami degli if aperti: alla posizione p lo sono gli if del frame il cui
      * JMPF e' prima di p e il cui ASSERT non e' ancora stato eseguito. */
@@ -2226,14 +2244,16 @@ static char *dbg_step_back_here(VM *vm, char *buf, const char *fname, char *cur_
     IfDescriptor *ifs = calloc((size_t)(cap < 16 ? 16 : cap), sizeof(IfDescriptor));
     int nifs = collect_ifs(vm, fname, buf, ifs, cap < 16 ? 16 : cap);
     for (int i = 0; i < nifs; i++)
-        if (ifs[i].jmpf_else_line < cur_phys && cur_phys <= ifs[i].assert_line &&
+        if (ifs[i].jmpf_else_line >= blo && ifs[i].assert_line <= bhi &&
+            ifs[i].jmpf_else_line < cur_phys && cur_phys <= ifs[i].assert_line &&
             if_branch_top >= 0)
             if_branch_top--;
     for (uint ln = 0, done = 0; !done; ) {
         /* push dall'esterno verso l'interno: JMPF in ordine crescente */
         uint best = 0; int bi = -1;
         for (int i = 0; i < nifs; i++)
-            if (ifs[i].jmpf_else_line < phys && phys <= ifs[i].assert_line &&
+            if (ifs[i].jmpf_else_line >= blo && ifs[i].assert_line <= bhi &&
+                ifs[i].jmpf_else_line < phys && phys <= ifs[i].assert_line &&
                 ifs[i].jmpf_else_line > ln && (bi < 0 || ifs[i].jmpf_else_line < best)) {
                 best = ifs[i].jmpf_else_line; bi = i;
             }
@@ -2244,13 +2264,21 @@ static char *dbg_step_back_here(VM *vm, char *buf, const char *fname, char *cur_
     if_descs_free(ifs, nifs);
     free(ifs);
 
+    *newptr = go_to_line(buf, phys);
+    return *newptr ? DBG_U_OK : DBG_U_FAIL;
+}
+
+/* Toglie l'ultima azione dalla storia senza eseguirne l'inversa, perche' non
+ * c'e' nulla da invertire: il thread e' uscito all'indietro da una call
+ * (DBG_U_EXIT) senza aver fatto nulla dentro, o il fork di un par e' stato
+ * disfatto con i rami fermi al loro inizio. La riga della call (o di
+ * PAR_START) torna a essere la prossima da eseguire. */
+static void dbg_pop_last_action(VMDebugState *d, DbgThr *t)
+{
+    if (!d || !t) return;
     pthread_mutex_lock(&d->pause_mtx);
-    d->mode = VM_MODE_STEP_BACK;
+    if (t->hist_top >= 0) dbg_thr_truncate(d, t, t->hist_top - 1);
     pthread_mutex_unlock(&d->pause_mtx);
-    /* la riga disfatta si registra arrivandoci; per un par restano i record
-     * fino a quello prima del par */
-    d->history_top = par.start_line ? k : k - 1;
-    return go_to_line(buf, phys);
 }
 
 #endif /* VM_INVERT_H */

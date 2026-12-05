@@ -49,10 +49,10 @@ int main(void)
     vm_debug_set_breakpoint(dbg, 42);
 
     int line = vm_debug_continue(dbg);
-    printf("breakpoint line=%d current=%d history_top=%d\n", line, dbg->current_line, dbg->history_top);
-    for (int i = dbg->history_top - 8; i <= dbg->history_top; i++) {
+    printf("breakpoint line=%d current=%d history_top=%d\n", line, dbg->current_line, dbg->focus->hist_top);
+    for (int i = dbg->focus->hist_top - 8; i <= dbg->focus->hist_top; i++) {
         if (i < 0) continue;
-        printf("H[%d] line=%d instr=%s\n", i, dbg->history[i].line, dbg->history[i].instr);
+        printf("H[%d] line=%d instr=%s\n", i, dbg->focus->hist[i].line, dbg->focus->hist[i].instr);
     }
 
     int s1 = vm_debug_step_back(dbg);

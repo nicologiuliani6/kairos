@@ -59,11 +59,11 @@ static char *compile_kairos_to_bytecode(const char *kairos_file)
 
 static void print_history_tail(VMDebugState *dbg, int n)
 {
-    int from = dbg->history_top - n + 1;
+    int from = dbg->focus->hist_top - n + 1;
     if (from < 0) from = 0;
-    printf("history_top=%d current_line=%d\n", dbg->history_top, dbg->current_line);
-    for (int i = from; i <= dbg->history_top; i++) {
-        printf("  [%d] line=%d instr=%s\n", i, dbg->history[i].line, dbg->history[i].instr);
+    printf("history_top=%d current_line=%d\n", dbg->focus->hist_top, dbg->current_line);
+    for (int i = from; i <= dbg->focus->hist_top; i++) {
+        printf("  [%d] line=%d instr=%s\n", i, dbg->focus->hist[i].line, dbg->focus->hist[i].instr);
     }
 }
 

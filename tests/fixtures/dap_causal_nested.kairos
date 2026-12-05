@@ -1,0 +1,26 @@
+// Fixture di tests/test-dap/test_dap_causal_undo.c: par annidato; un ramo del
+// par interno (riga 13) comunica con un ramo del par esterno (riga 19).
+procedure main()
+    local channel c = empty
+    local int p = 0
+    local int q = 0
+    local int r = 0
+    local int s = 0
+    par
+        p += 1
+        par
+            q += 2
+            ssend(<q>, c)
+        and
+            r += 3
+        rap
+        p += 10
+    and
+        srecv(<s>, c)
+        s += 1
+    rap
+    delocal int s = 3
+    delocal int r = 3
+    delocal int q = 0
+    delocal int p = 11
+    delocal channel c = empty

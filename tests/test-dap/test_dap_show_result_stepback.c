@@ -42,12 +42,12 @@ static char *compile_kairos_to_bytecode(const char *kairos_file)
 
 static void print_tail(VMDebugState *dbg, int n)
 {
-    int from = dbg->history_top - n + 1;
+    int from = dbg->focus->hist_top - n + 1;
     if (from < 0) from = 0;
-    printf("current_line=%d history_top=%d\n", dbg->current_line, dbg->history_top);
-    for (int i = from; i <= dbg->history_top; i++) {
+    printf("current_line=%d history_top=%d\n", dbg->current_line, dbg->focus->hist_top);
+    for (int i = from; i <= dbg->focus->hist_top; i++) {
         printf("  H[%d] frame=%s line=%d instr=%s\n",
-               i, dbg->history[i].frame, dbg->history[i].line, dbg->history[i].instr);
+               i, dbg->focus->hist[i].frame, dbg->focus->hist[i].line, dbg->focus->hist[i].instr);
     }
 }
 

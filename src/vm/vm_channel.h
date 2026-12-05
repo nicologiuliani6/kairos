@@ -3,6 +3,7 @@
 
 #include <stdlib.h>
 #include "vm_types.h"
+#include "vm_dbgthr.h"   /* stato dei thread per il debugger */
 
 /* ======================================================================
  *  Thread che possono avanzare, su tutto il programma
@@ -32,6 +33,7 @@ static inline void notify_sender_turn_done(ThreadArgs *sender)
     if (!sender) return;
     pthread_mutex_lock(sender->done_mtx);
     sender->turn_done = 1;
+    dbg_chan_wake(sender);
     pthread_cond_broadcast(sender->done_cond);
     pthread_mutex_unlock(sender->done_mtx);
 }
@@ -43,6 +45,7 @@ static inline void wait_for_turn_done(ThreadArgs *ta)
     pthread_mutex_lock(ta->done_mtx);
     ta->blocked = 1;
     run_dec();
+    if (!ta->turn_done && !ta->finished) dbg_chan_block(ta);
     while (!ta->turn_done && !ta->finished)
         pthread_cond_wait(ta->done_cond, ta->done_mtx);
     ta->turn_done = 0;
@@ -103,6 +106,7 @@ static inline int op_wait(Channel *ch, int is_send)
             if (!ch->recv_q_head) ch->recv_q_tail = NULL;
             ch->sender_args = self->thread_args;
             w->ready = 1;
+            dbg_chan_wake(w->thread_args);
             pthread_cond_signal(&w->cond);
             pthread_mutex_unlock(&ch->mtx);
             wait_for_turn_done(current_thread_args);
@@ -114,6 +118,7 @@ static inline int op_wait(Channel *ch, int is_send)
         if (ch->send_q_tail) ch->send_q_tail->next = self; else ch->send_q_head = self;
         ch->send_q_tail = self;
         signal_blocked(current_thread_args);
+        dbg_chan_block(current_thread_args);
         while (!self->ready) pthread_cond_wait(&self->cond, &ch->mtx);
         clear_blocked(current_thread_args);
         pthread_mutex_unlock(&ch->mtx);
@@ -127,6 +132,7 @@ static inline int op_wait(Channel *ch, int is_send)
             if (!ch->send_q_head) ch->send_q_tail = NULL;
             ch->sender_args = w->thread_args;
             w->ready = 1;
+            dbg_chan_wake(w->thread_args);
             pthread_cond_signal(&w->cond);
             pthread_mutex_unlock(&ch->mtx);
             pthread_cond_destroy(&self->cond);
@@ -136,6 +142,7 @@ static inline int op_wait(Channel *ch, int is_send)
         if (ch->recv_q_tail) ch->recv_q_tail->next = self; else ch->recv_q_head = self;
         ch->recv_q_tail = self;
         signal_blocked(current_thread_args);
+        dbg_chan_block(current_thread_args);
         while (!self->ready) pthread_cond_wait(&self->cond, &ch->mtx);
         clear_blocked(current_thread_args);
         pthread_mutex_unlock(&ch->mtx);

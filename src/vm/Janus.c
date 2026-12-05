@@ -55,10 +55,37 @@ static inline int extract_srcline(const char *raw_line)
     return atoi(at + 1);
 }
 
-/* Annidamento di vm_run_BT nel thread: 1 = l'esecuzione del programma; di
- * piu' solo dentro un'inversione (uncall eseguite in avanti mentre si inverte),
- * dove il passo indietro del debugger non si applica. */
-static __thread int g_run_bt_depth = 0;
+/* Debugger: il thread corrente nel registro (vm_dbgthr.h). Lo chiama il thread
+ * del debugger per il thread principale (Janus_dap.c); i rami lo impostano in
+ * thread_entry. */
+void vm_dbg_set_self(DbgThr *t)
+{
+    tl_dbg_thr    = t;
+    tl_dbg_owner  = t;
+    tl_dbg_opaque = 0;
+}
+
+/* Gancio del debugger prima dell'istruzione in ptr (riga fino a nl), dentro il
+ * ciclo di vm_run_BT: il debugger puo' chiedere di uscire (fine della
+ * sessione, o un'esecuzione fermata) o di disfare l'azione precedente del
+ * thread. In quel caso l'esecuzione riparte dalla riga dell'azione disfatta;
+ * all'inizio di una procedura si esce all'indietro dalla call, con il record
+ * di attivazione del chiamante, che e' qui in cs. */
+#define VM_DBG_HOOK_STMT \
+    if (vm->dbg && vm->dbg->initialized) { \
+        VM_LINE_DUP(raw, ptr, nl);    /* riga intatta, per il debugger */ \
+        int _h = dbg_hook(vm, extract_srcline(raw), fname, raw, 0); \
+        if (_h == DBG_LEAVE) goto done; \
+        if (_h == DBG_BACK) { \
+            char *_np = ptr; \
+            int _u = dbg_undo_unit(vm, orig, fname, ptr, &_np); \
+            if (_u == DBG_U_EXIT) { \
+                if (cs_top < 0) { tl_dbg_thr->exit_back = 1; goto done; } \
+                VM_CS_EXIT_BACK(); \
+            } else ptr = _np; \
+            continue; \
+        } \
+    }
 
 /* ======================================================================
  *  vm_run_BT — loop principale di esecuzione
@@ -105,7 +132,7 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
         Stack  saved_local_vars;
         int    is_recursive_clone;
         int    base_findex;   /* frame-base della proc chiamata: per decremento `active` a END_PROC */
-        int    hist_at_call;  /* debugger: indice nella storia della riga CALL */
+        char  *call_ptr;      /* debugger: la riga della CALL, per uscirne all'indietro */
     } CallRecord;
     /* Call stack dinamico: cresce on-demand (raddoppia). Nessun hard cap.
      * Gli slot nuovi sono azzerati: i loro buffer partono vuoti. Si alloca
@@ -122,7 +149,6 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
         cs = _nb; cs_cap = _nc; \
     } \
 } while (0)
-    g_run_bt_depth++;
     /* Frame e riga pubblicati da chi ci ha chiamato: si rimettono all'uscita. */
     const char *fx_prima = tl_fx_nome;
     uint        fx_fi_prima = tl_fx_fi;
@@ -146,6 +172,22 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
     /* La riga pubblicata per cn_cerca (tl_riga_*) si ritira all'istruzione
      * dopo; le righe decodificate non la pubblicano. */
     int riga_pubblicata = 0;
+    /* Debugger: uscita all'indietro dalla call in cima a cs (nessuna azione
+     * fatta dentro): come END_PROC, ma si torna sulla riga della CALL. */
+#define VM_CS_EXIT_BACK() do { \
+        int _cfi = cs[cs_top].callee_findex; \
+        if (vm->frames[cs[cs_top].base_findex]->active > 0) \
+            vm->frames[cs[cs_top].base_findex]->active--; \
+        for (int _k = 0; _k < cs[cs_top].saved_param_count; _k++) \
+            vm->frames[_cfi]->vars[vm->frames[_cfi]->param_indices[_k]] = cs[cs_top].saved_params[_k]; \
+        stack_restore(&vm->frames[_cfi]->LocalVariables, cs[cs_top].saved_local_vars); \
+        ptr = cs[cs_top].call_ptr; \
+        vm_buf_set(&fname, &fname_cap, cs[cs_top].caller_frame); \
+        VM_FNAME_CAMBIATO(); \
+        cs_top--; \
+        tl_dbg_thr->depth--; \
+        dbg_pop_last_action(vm->dbg, tl_dbg_thr); \
+    } while (0)
     while (*ptr) {
         if (riga_pubblicata) {
             tl_riga_copia = tl_riga_fine = tl_riga_orig = NULL;
@@ -180,17 +222,7 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
             VmDec *d = dec[krow];
             if ((uintptr_t)d <= 2) d = (d == VMD_TESTO) ? NULL : vm_dec_riga(krow);
             if (d) {
-                if (vm->dbg && vm->dbg->initialized) {
-                    VM_LINE_DUP(raw, ptr, nl);    /* riga intatta, per il debugger */
-                    int can = (g_run_bt_depth == 1 && !current_thread_args);
-                    int back = dbg_hook(vm->dbg, extract_srcline(raw), fname, raw, can);
-                    if (vm->dbg->mode == VM_MODE_DONE && g_inversion_depth == 0) goto done;
-                    if (back) {
-                        ptr = dbg_step_back_here(vm, orig, fname, ptr,
-                                                 cs_top >= 0 ? cs[cs_top].hist_at_call : -1);
-                        continue;
-                    }
-                }
+                VM_DBG_HOOK_STMT
                 if (g_vm_stats_enabled) vm_stats_sample(vm);
                 switch (opc) {
                 case OPC_PUSHEQ:  vm_x_pusheq (vm, fname, cur_fi, d); break;
@@ -234,19 +266,7 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
 
         /* ── DEBUG HOOK ── chiamato prima di ogni istruzione breakpointable ── */
         if (opc != OPC_PROC && opc != OPC_PARAM && opc != OPC_HALT) {
-            if (vm->dbg && vm->dbg->initialized) {
-                VM_LINE_DUP(raw, ptr, nl);    /* riga intatta, per il debugger */
-                int can = (g_run_bt_depth == 1 && !current_thread_args);
-                int back = dbg_hook(vm->dbg, extract_srcline(raw), fname, raw, can);
-                if (vm->dbg->mode == VM_MODE_DONE && g_inversion_depth == 0) goto done;
-                if (back) {
-                    /* Passo indietro: l'inversa dell'istruzione precedente, poi
-                     * l'esecuzione riparte da quella istruzione. */
-                    ptr = dbg_step_back_here(vm, orig, fname, ptr,
-                                             cs_top >= 0 ? cs[cs_top].hist_at_call : -1);
-                    continue;
-                }
-            }
+            VM_DBG_HOOK_STMT
             if (g_vm_stats_enabled) vm_stats_sample(vm);
         }
 
@@ -270,6 +290,7 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
                 vm_buf_set(&fname, &fname_cap, cs[cs_top].caller_frame);
                 VM_FNAME_CAMBIATO();
                 cs_top--;
+                if (dbg_me()) dbg_me()->depth--;
             } else break;
             continue;
         }
@@ -326,8 +347,8 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
             cs[cs_top].is_recursive_clone = is_rec || reentrant;
             cs[cs_top].callee_findex      = cfi;
             cs[cs_top].base_findex        = (int)base_fi_pn;
-            cs[cs_top].hist_at_call       = (vm->dbg && vm->dbg->initialized)
-                                            ? vm->dbg->history_top : -1;
+            cs[cs_top].call_ptr           = ptr;
+            if (dbg_me()) dbg_me()->depth++;
             vm->frames[base_fi_pn]->active++;
             vm_buf_set(&cs[cs_top].caller_frame, &cs[cs_top].caller_frame_cap, fname);
             int  pc = vm->frames[cfi]->param_count, *pi = vm->frames[cfi]->param_indices;
@@ -431,8 +452,10 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
             /* Restore '\n' su orig prima del recursive scan: invert_op_to_line ->
                collect_ifs/collect_loops scansionano `orig` cercando '\n', con '\0'
                ancora attivo qui la scan si fermerebbe prematuramente. */
+            tl_dbg_opaque++;    /* debugger: la uncall e' un'azione sola */
             invert_op_to_line(vm, inv_name, orig, vm->frames[cfi]->end_addr - 1,
                               vm->frames[cfi]->addr + 1, 1);
+            tl_dbg_opaque--;
             VMLOG("[UNCALL] invert_op_to_line completata\n");
             for (int k = 0; k < pc; k++) vm->frames[cfi]->vars[pi[k]] = sv[k];
             stack_restore(&vm->frames[cfi]->LocalVariables, slv);
@@ -441,9 +464,13 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
         }
         else if (opc == OPC_PAR_START) {
             ParBlock pb = scan_par_block(nl + 1);
-            exec_par_threads(vm, orig, fname, &pb, 0);
-            ptr = pb.after_end ? pb.after_end : nl + 1;
+            int annullato = exec_par_threads(vm, orig, fname, &pb, 0);
             par_block_free(&pb);
+            if (annullato) {    /* debugger: fork disfatto, si resta su PAR_START */
+                dbg_pop_last_action(vm->dbg, tl_dbg_thr);
+                continue;
+            }
+            ptr = pb.after_end ? pb.after_end : nl + 1;
             continue;
         }
         else if ((tl_riga_copia = lb, tl_riga_fine = lb + lb_len, tl_riga_orig = copia_da,
@@ -489,10 +516,10 @@ void vm_run_BT(VM *vm, char *buffer, char *frame_name_init)
     }
 
 done:
+#undef VM_CS_EXIT_BACK
 #undef VM_FNAME_CAMBIATO
     tl_fx_nome = fx_prima; tl_fx_fi = fx_fi_prima;
     tl_riga_copia = rc_prima; tl_riga_fine = rf_prima; tl_riga_orig = ro_prima;
-    g_run_bt_depth--;
     for (uint k = 0; k < cs_cap; k++) {
         free(cs[k].caller_frame);
         free(cs[k].saved_params);

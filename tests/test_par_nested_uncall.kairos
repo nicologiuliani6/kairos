@@ -1,0 +1,28 @@
+// uncall di un par il cui ramo contiene, dopo e prima di altre istruzioni,
+// un par annidato: il ramo si inverte per intero e il par interno una volta sola.
+procedure f(int p, int q, int r)
+    par
+        p += 1
+        par
+            q += 2
+        and
+            r += 3
+        rap
+        p += 10
+    and
+        skip
+    rap
+
+procedure main()
+    local int p = 0
+    local int q = 0
+    local int r = 0
+    call f(p, q, r)
+    show(p)
+    uncall f(p, q, r)
+    show(p)
+    show(q)
+    show(r)
+    delocal int r = 0
+    delocal int q = 0
+    delocal int p = 0
