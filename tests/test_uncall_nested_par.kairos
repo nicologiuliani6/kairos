@@ -1,0 +1,41 @@
+// uncall di una procedura non ricorsiva (w) che chiama e disfa una ricorsiva con par (r).
+// Invertendo w a tempo di esecuzione, l'inverso di CALL r__inv e' call r in avanti.
+procedure r(int lo, int hi, int k)
+    if (hi - lo) == 1 then
+        k += 1
+    else
+        local int mid = 0
+        mid += (lo + ((hi - lo) / 2))
+        local int k1 = 0
+        local int k2 = 0
+        par
+            call r(lo, mid, k1)
+        and
+            call r(mid, hi, k2)
+        rap
+        k += (k1 + k2)
+        uncall r(mid, hi, k2)
+        uncall r(lo, mid, k1)
+        delocal int k2 = 0
+        delocal int k1 = 0
+        mid -= (lo + ((hi - lo) / 2))
+        delocal int mid = 0
+    fi (hi - lo) == 1
+
+procedure w(int hi, int res)
+    local int z = 0
+    local int k = 0
+    call r(z, hi, k)
+    res += k
+    uncall r(z, hi, k)
+    delocal int k = 0
+    delocal int z = 0
+
+procedure main()
+    local int hi = 3
+    local int res = 0
+    call w(hi, res)
+    show(res)
+    uncall w(hi, res)
+    delocal int res = 0
+    delocal int hi = 3

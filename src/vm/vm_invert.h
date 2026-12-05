@@ -904,9 +904,19 @@ static int invert_call_via_compiled_inverse(VM *vm, char *buf, uint caller_fi, c
 {
     if (!pn) return 0;
     size_t pl = strlen(pn);
+    const size_t sl = sizeof("__inv") - 1;
     char invn[pl + sizeof("__inv")];
-    memcpy(invn, pn, pl);
-    memcpy(invn + pl, "__inv", sizeof("__inv"));
+    if (pl > sl && !strcmp(pn + pl - sl, "__inv")) {
+        /* `CALL f__inv` e' una `uncall f` compilata: il suo inverso e' `call f`,
+         * cioe' il corpo di f in avanti. Invertire a tempo di esecuzione il
+         * corpo di f__inv (con i par e i frame clonati dei rami) non serve e
+         * sbaglia quando f__inv contiene un par. */
+        memcpy(invn, pn, pl - sl);
+        invn[pl - sl] = '\0';
+    } else {
+        memcpy(invn, pn, pl);
+        memcpy(invn + pl, "__inv", sizeof("__inv"));
+    }
     if (char_id_map_lookup(&FrameIndexer, invn) < 0) return 0;
     uint cfi = current_thread_args ? clone_frame_for_thread(vm, invn)
                                    : char_id_map_get(&FrameIndexer, invn);
